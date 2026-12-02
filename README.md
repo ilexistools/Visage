@@ -1,6 +1,6 @@
 # Visage
 
-**Design agent workflows as state machines of Skills, visually or through MCP, and ship them as Claude Code and Codex plugins.**
+**Design agent workflows as state machines of Skills using the visual editor, its chat, or MCP. Ship them as Claude Code and Codex plugins.**
 
 Long, multi-step instructions are fragile: agents skip steps, merge them, or carry on after a check has failed. Visage makes the process explicit. Each step is a Skill with its own instructions, each decision is a typed result, and a small runner tells the agent which step comes next, so the order and the checks hold every time.
 
@@ -8,7 +8,7 @@ Long, multi-step instructions are fragile: agents skip steps, merge them, or car
 
 ## How it works
 
-1. **Design** the workflow on a canvas, or let an agent build it through the `visage` MCP server. Every step gets a `SKILL.md` with its instructions and reference files.
+1. **Design** the workflow on the canvas, ask the editor chat to build it, or connect an agent to the `visage` MCP server. Each executable step gets a `SKILL.md` with its instructions and reference files.
 2. **Decide** with typed results. A step can answer a yes/no question, pick one option, or give a score, and arcs route on that result.
 3. **Export** a plugin. The agent follows an orchestrator Skill, executes one step at a time, and submits each result to a runner that validates it, retries with feedback when it is invalid, and picks the next step.
 
@@ -26,6 +26,7 @@ flowchart LR
 ## Features
 
 - **Visual editor**: drag steps, connect them, choose curved, straight or orthogonal lines, and edit each step's Skill in a Markdown editor with its reference files (PDFs, examples, code).
+- **Workflow chat** lets you create and edit workflows, use attachments, resume conversations and undo changes made by the agent.
 - **Typed evaluations**: `predicate` (true or false), `choice` (one option from a list) or `score` (0 to 1), with retries, failure routes, and warnings for results that have nowhere to go.
 - **MCP server**: 19 tools let Claude Code, Codex or any MCP client create, edit, validate and export workflows, and open the editor on the project they are working on.
 - **Portable plugins**: an export runs without Visage. It needs only Node.js, in Claude Code, in Codex, or with any agent that can run shell commands.
@@ -62,6 +63,34 @@ claude --plugin-dir dist/visage
 ```bash
 claude mcp add visage -- node /path/to/Visage/server/dist/visage/server/visage.js --stdio
 ```
+
+## Using the editor
+
+- In the Explorer, click **New project**, enter a name and open **Choose folder**. Browse to the parent folder or enter its path directly. Use **Create folder** to make a subfolder, then **Use this folder** to select it. Visage creates the project in its own subfolder at that location.
+- Right-click a node and open **Node state** to set it to **Normal**, **Initial** or **Final**. The check mark shows its current state. You can also change the state in the Inspector.
+- Use the expand icon in the **Inspector** or **Markdown editor** header for more room. In the Markdown editor, it works in both **Edit** and **Preview**. Click the icon again to restore the previous size.
+- The **Explorer** toggle is in the canvas toolbar. `Ctrl+B` on Windows and Linux or `⌘B` on macOS also toggles it.
+
+### Workflow chat
+
+Open **Chat** at the bottom of the Explorer. In **Chat settings**, choose a provider and save the configuration.
+
+| Provider | Setup |
+| --- | --- |
+| OpenAI, Claude (Anthropic API), DeepSeek | Enter a model ID with tool support and an API key. The server also accepts `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `DEEPSEEK_API_KEY` for the corresponding provider. |
+| LM Studio | Start the local server, enter its model ID and check the port (default `1234`). Enter an API key if the local server requires one. |
+| Codex / ChatGPT (CLI) | Install `codex` where the Visage server runs and sign in with `codex login`. Leave **Model ID** blank to use the CLI default. |
+| Claude Code (CLI) | Install `claude` where the Visage server runs and sign in with `claude auth login`. Leave **Model ID** blank to use the CLI default. |
+
+The CLI providers use the local CLI's authentication. If a CLI is outside `PATH`, set `VISAGE_CODEX_BIN` or `VISAGE_CLAUDE_BIN` to its executable path before starting Visage. Provider settings and any API keys entered in the editor are saved in `chat-settings.json` under the server's data directory. The editor can replace or remove a saved key.
+
+Open a project and describe a change, for example, “Add a review step that sends the draft back for revision when it needs changes.” If there are no projects yet, you can ask the chat to create one. The chat uses Visage tools to edit nodes, transitions, evaluations, Skills and project files. The changes appear on the canvas after the reply. Run exported workflows separately in an agent harness.
+
+Use the paperclip or drag files into the message box. You can attach up to **four files**, with a limit of **8 MB per file** and **16 MB total** per message. The agent can read text attachments and copy originals into the project on request. Compatible OpenAI and Claude API models can also inspect images and PDFs. LM Studio and DeepSeek can inspect images with a supported model. CLI providers can read text attachments and import other file types as project references. Uploaded files remain available for download from the conversation.
+
+**New conversation** opens a blank chat and preserves the current one. **Conversation history** lists saved conversations for the open project. Use the trash icon next to a conversation to delete it, or **Clear all conversations** to remove saved conversations across projects in this browser. Deletion also removes the chat's uploaded copies. Files already imported into a project stay there. Conversation history is stored in the browser, while uploaded files are stored on the local Visage server.
+
+After the agent changes a project, **Undo changes** below the reply restores the affected workflow and files. If one of those files has changed since the reply, Visage reports the conflict before restoring anything. Undoing creation of an untouched project moves its folder into the server's `chat-undo` directory and removes it from the Explorer.
 
 ## Evaluations
 
@@ -130,6 +159,7 @@ cd server && npm test && npm run typecheck   # tests, including documentation ch
 | `server/src/engine.ts` | Expressions, evaluation and transitions, shared with the exported runner |
 | `server/src/workflow.ts`, `projects.ts`, `store.ts` | Validation, project and file operations, catalog |
 | `server/src/mcp.ts`, `http.ts`, `main.ts` | MCP tools, REST API and static editor, process entry point |
+| `server/src/chat*.ts` | Chat providers, settings, attachments and undo |
 | `server/src/exporter.ts`, `runner/flow.ts`, `mermaid.ts` | Plugin export, the runner bundled as `flow.mjs`, Mermaid diagrams |
 | `server/build.mjs` | Bundles the server into one `visage.js` and assembles the plugin |
 | `docs/harness/` | Documentation for harnesses, packaged into the plugin |
@@ -140,7 +170,7 @@ Projects are listed in `~/.visage/projects.json`; set `VISAGE_DATA_DIR` to use a
 
 ## Security
 
-Visage listens on `127.0.0.1` only and rejects requests from other websites, because its API writes files. Project files stay inside their project folder. Exported workflows run with the permissions of the agent that runs them, so review a workflow's Skills before running it.
+Visage listens on `127.0.0.1` only and rejects requests from other websites, because its API writes files. Project files stay inside their project folder. When you use a cloud chat provider, it receives your messages and the attachment and project content used for that request. API keys entered in the editor are stored in a local file without encryption and are kept out of chat messages. Exported workflows run with the permissions of the agent that runs them, so review a workflow's Skills before running it.
 
 ## License
 
@@ -148,4 +178,4 @@ Visage listens on `127.0.0.1` only and rejects requests from other websites, bec
 
 ## Status
 
-Visage is in early development and evolving quickly; the workflow format may still change. Releases are listed in the [changelog](CHANGELOG.md) and tagged on GitHub. The editor shows its version and build in the top bar (hover the version for the commit).
+Visage is in early development and evolving quickly; the workflow format may still change. Releases are listed in the [changelog](CHANGELOG.md) and tagged on GitHub. The editor shows its version in the footer. Hover over the version to see the build commit.

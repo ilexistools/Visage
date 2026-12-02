@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
+import { recordChatFile } from './chatUndo.ts'
 import { PLACEHOLDER_SKILL } from './skillQuality.ts'
 import type { Evaluation, Postcondition, Transition, Workflow, WorkflowNode } from './engine.ts'
 import { badRequest, checkedId, defaultProjectsDir, expandHome, findProject, inside, isInside, listProjects, notFound, now, projectDir, updateProjects, withLock, workflowPath, writeJson, writeText, type Project } from './store.ts'
@@ -83,7 +84,8 @@ export function putWorkflow(id: string, source: string) {
 
 function writeWorkflow(id: string, source: string) {
   const result = validateWorkflow(source, projectDir(id))
-  writeText(workflowPath(id), source)
+  const path = workflowPath(id)
+  recordChatFile(id, path, () => writeText(path, source))
   return result
 }
 
@@ -264,7 +266,9 @@ export function readFile(id: string, path: string): string {
   if (!existsSync(target)) {
     const referenced = Object.values(load(id).nodes).some(node => node?.skill?.path === path)
     if (!referenced || !path.endsWith('SKILL.md') || !path.startsWith('skills/')) throw notFound(`File not found: ${path}`)
-    writeText(target, PLACEHOLDER_SKILL)
+    withLock(workflowPath(id), () => {
+      if (!existsSync(target)) recordChatFile(id, target, () => writeText(target, PLACEHOLDER_SKILL))
+    })
   }
   if (!statSync(target).isFile() || statSync(target).size > 2_000_000) throw badRequest('Invalid project file')
   return readFileSync(target, 'utf8')
@@ -272,18 +276,20 @@ export function readFile(id: string, path: string): string {
 
 /** Delete a project file such as an imported reference. Workflow, metadata and used Skills are protected. */
 export function deleteFile(id: string, path: string) {
-  const root = projectDir(id)
-  const target = inside(root, path)
-  const relativePath = relative(root, target).split(sep).join('/')
-  if (relativePath === 'workflow.yaml' || relativePath === 'project.json') throw badRequest(`${relativePath} cannot be deleted`)
-  if (Object.values(load(id).nodes).some(node => node?.skill?.path === relativePath)) throw badRequest(`${relativePath} is used by a step; change the step's Skill first`)
-  if (!existsSync(target)) throw notFound(`File not found: ${relativePath}`)
-  if (!statSync(target).isFile()) throw badRequest('Only files can be deleted')
-  unlinkSync(target)
-  return { path: relativePath, status: 'deleted' }
+  return withLock(workflowPath(id), () => {
+    const root = projectDir(id)
+    const target = inside(root, path)
+    const relativePath = relative(root, target).split(sep).join('/')
+    if (relativePath === 'workflow.yaml' || relativePath === 'project.json') throw badRequest(`${relativePath} cannot be deleted`)
+    if (Object.values(load(id).nodes).some(node => node?.skill?.path === relativePath)) throw badRequest(`${relativePath} is used by a step; change the step's Skill first`)
+    if (!existsSync(target)) throw notFound(`File not found: ${relativePath}`)
+    if (!statSync(target).isFile()) throw badRequest('Only files can be deleted')
+    recordChatFile(id, target, () => unlinkSync(target))
+    return { path: relativePath, status: 'deleted' }
+  })
 }
 
-export function writeFile(id: string, path: string, content: string, encoding: 'utf-8' | 'base64' = 'utf-8') {
+export function writeFile(id: string, path: string, content: string, encoding: 'utf-8' | 'base64' = 'utf-8', overwrite = true) {
   const root = projectDir(id)
   const target = inside(root, path)
   // These files are only changed through validated operations.
@@ -298,6 +304,9 @@ export function writeFile(id: string, path: string, content: string, encoding: '
     bytes = Buffer.from(content, 'utf8')
   }
   if (bytes.length > MAX_FILE_BYTES) throw badRequest('Project files must be smaller than 25 MB')
-  writeText(target, bytes)
+  withLock(workflowPath(id), () => {
+    if (!overwrite && existsSync(target)) throw badRequest('A file already exists at this project path. Choose a new path or explicitly allow replacement.')
+    recordChatFile(id, target, () => writeText(target, bytes))
+  })
   return { path: relative(root, target).split(sep).join('/'), size: bytes.length }
 }

@@ -5,9 +5,11 @@ import { toPng } from 'html-to-image'
 import yaml from 'js-yaml'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
-import { BookOpen, CircleHelp, Code2, Ellipsis, Eye, Folder, FolderPlus, GripVertical, CornerDownRight, FileCode2, FileText, FlaskConical, Image as ImageIcon, Magnet, TriangleAlert, Package, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Slash, Spline, SquarePlus, Trash2, Unplug, Upload, Workflow } from 'lucide-react'
+import { BookOpen, Check, CircleHelp, Code2, Ellipsis, Eye, Folder, FolderPlus, GripVertical, CornerDownRight, FileCode2, FileText, FlaskConical, Image as ImageIcon, Magnet, Maximize2, Minimize2, TriangleAlert, Package, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Slash, Spline, SquarePlus, Trash2, Unplug, Upload, Workflow } from 'lucide-react'
 import { api, del, post, put } from './api'
 import { ArcConditions, EvaluationEditor } from './EvaluationEditor'
+import { FolderBrowser } from './FolderBrowser'
+import { WorkflowChat, type ChatAttachment, type ChatRequest, type ChatResult } from './WorkflowChat'
 import { TestsPanel } from './TestsPanel'
 import { conditionSummary } from './evaluation'
 import { autoLayout, estimateLabelSize } from './autoLayout'
@@ -18,6 +20,25 @@ type WorkflowDoc = { version: number; workflow: { id: string; name: string; vers
 type Project = { id: string; name: string; root_path?: string }
 type ContextTarget = { kind: 'node'; id: string } | { kind: 'edge'; id: string; source: string; target: string } | null
 type ContextMenuState = { x: number; y: number; flowPosition: { x: number; y: number }; target: ContextTarget }
+const NODE_STATES = [
+  { value: 'normal', label: 'Normal' },
+  { value: 'initial', label: 'Initial' },
+  { value: 'final', label: 'Final' },
+] as const
+type NodeState = typeof NODE_STATES[number]['value']
+
+function replacementStart(workflow: WorkflowDoc, id: string) {
+  return Object.keys(workflow.nodes).find(candidate => candidate !== id && !workflow.nodes[candidate].terminal)
+}
+
+function nodeStateOptions(workflow: WorkflowDoc, id: string) {
+  const initial = workflow.start === id
+  const current = initial ? 'initial' : workflow.nodes[id]?.terminal ? 'final' : 'normal'
+  const canReplaceStart = !initial || !!replacementStart(workflow, id)
+  return NODE_STATES.map(({ value, label }) => ({
+    value, label, checked: value === current, disabled: value !== 'initial' && !canReplaceStart,
+  }))
+}
 
 const emptyWorkflow: WorkflowDoc = { version: 1, workflow: { id: '', name: '', version: '0.1.0' }, start: '', nodes: {} }
 const defaultNodeLabel = (_type?: string) => 'Step'
@@ -57,7 +78,7 @@ function InlineText({ value, onCommit, tag = 'span', className = '', title, plac
 function FlowNode({ data, selected }: any) {
   const used = new Set<string>(data.usedHandles || [])
   return <div className={`flow-node ${data.kind} ${data.isFinal ? 'final' : ''} ${data.status || ''} ${selected ? 'selected' : ''} ${data.inPath ? 'in-path' : ''}`}>
-    {data.isInitial && <svg className="initial-state-arrow" viewBox="0 0 24 30" aria-label="Initial state"><path d="M1 1 L22 15 L1 29 Z" fill="none" stroke="#42536a" strokeWidth={1.5} strokeLinejoin="round" /></svg>}
+    {data.isInitial && <svg className="initial-state-arrow" viewBox="0 0 24 30" aria-label="Initial state"><path d="M1 1 L22 15 L1 29 Z" /></svg>}
     {(Object.keys(PORT_SLOTS) as PortSide[]).flatMap(side => PORT_SLOTS[side].map((offset, slot) => <FlowPort key={portId(side, slot)} id={portId(side, slot)} side={side} offset={offset} used={used.has(portId(side, slot))} />))}
     <InlineText tag="strong" className="flow-node-title" value={data.label} onCommit={data.onLabelChange} title={data.label ? `${data.label}\n\nDouble-click to edit label` : 'Double-click to edit label'} />
     <InlineText className="flow-node-description" value={data.description || ''} onCommit={data.onDescriptionChange} title={data.description ? `${data.description}\n\nDouble-click to edit description` : 'Double-click to edit description'} />
@@ -119,6 +140,7 @@ export default function App() {
   const [selectedNode, setSelectedNode] = useState<string | null>(null)
   const [files, setFiles] = useState<string[]>([])
   const [skillEditorOpen, setSkillEditorOpen] = useState(false)
+  const [skillEditorMaximized, setSkillEditorMaximized] = useState(false)
   const [skillPreview, setSkillPreview] = useState(false)
   const [skillEditorPath, setSkillEditorPath] = useState('')
   const [skillEditorLabel, setSkillEditorLabel] = useState('')
@@ -135,15 +157,18 @@ export default function App() {
   /** Positions the last automatic layout produced: clicking again on them asks for a variation. */
   const lastLayoutRef = useRef('')
   const [busy, setBusy] = useState(false)
+  const [chatWorking, setChatWorking] = useState(false)
+  const chatRequest = useRef(false)
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false)
   const [mobileProjectOpen, setMobileProjectOpen] = useState(false)
   const [explorerWidth, setExplorerWidth] = useState(() => Number(localStorage.getItem('vasm-explorer-width')) || 220)
   const [inspectorWidth, setInspectorWidth] = useState(() => Number(localStorage.getItem('vasm-inspector-width')) || 270)
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false)
+  const [inspectorMaximized, setInspectorMaximized] = useState(false)
   const [dialog, setDialog] = useState<{ kind: 'project' | 'rename' | 'delete'; projectId?: string } | null>(null)
   const [dialogName, setDialogName] = useState('')
   const [projectParentPath, setProjectParentPath] = useState('')
-  const [folderPickerBusy, setFolderPickerBusy] = useState(false)
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState(false)
   const [projectMenuId, setProjectMenuId] = useState('')
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
@@ -159,7 +184,7 @@ export default function App() {
   const [explorerCollapsed, setExplorerCollapsed] = useState(() => { try { return localStorage.getItem('vasm-explorer-collapsed') === '1' } catch { return false } })
   useEffect(() => { try { localStorage.setItem('vasm-explorer-collapsed', explorerCollapsed ? '1' : '0') } catch { /* storage unavailable */ } }, [explorerCollapsed])
   const toggleExplorer = useCallback(() => {
-    if (window.matchMedia('(max-width: 600px)').matches) setMobileProjectOpen(open => !open)
+    if (window.matchMedia('(max-width: 850px)').matches) setMobileProjectOpen(open => !open)
     else setExplorerCollapsed(collapsed => !collapsed)
   }, [])
   // Cmd/Ctrl+B shows or hides the Explorer, as in VS Code, except while typing.
@@ -327,20 +352,61 @@ export default function App() {
   const loadProjects = useCallback(async () => { try { setProjects(await api('/projects')) } catch (e) { tell(e) } }, [])
   useEffect(() => { loadProjects() }, [loadProjects])
 
-  const loadProject = useCallback(async (id: string) => {
+  const loadProject = useCallback(async (id: string, fromChat = false) => {
     // Save pending edits of the current project before switching.
-    if (pendingSaveRef.current && !(await pendingSaveRef.current())) return
+    if (!fromChat && (chatRequest.current || (pendingSaveRef.current && !(await pendingSaveRef.current())))) return
     try {
       const [result, projectFiles] = await Promise.all([api(`/projects/${id}/workflow`), api(`/projects/${id}/files`)])
-      setWorkflow(result.workflow); setSource(result.source); setFiles(projectFiles); setProjectId(id); setSelectedNode(null); setDirty(false); setYamlDirty(false); setMobileProjectOpen(false); setSkillEditorOpen(false); setSkillDirty(false)
+      setWorkflow(result.workflow); setSource(result.source); setFiles(projectFiles); setProjectId(id); setDirty(false); setYamlDirty(false); setSkillEditorOpen(false); setSkillDirty(false)
+      setSelectedNode(previous => fromChat && previous && Object.hasOwn(result.workflow.nodes, previous) ? previous : null)
+      if (!fromChat) setMobileProjectOpen(false)
       setWarnings(result.warnings ?? []); setWarningsOpen(false); setNotice('')
     } catch (e) { tell(e) }
   }, [])
+
+  const runChatOperation = async <T,>(action: () => Promise<T>) => {
+    if (chatRequest.current || busy || skillBusy) throw new Error('Wait for the current operation to finish.')
+    chatRequest.current = true
+    setChatWorking(true)
+    try {
+      if (pendingSaveRef.current && !(await pendingSaveRef.current())) throw new Error('Save the pending workflow or Skill edits before continuing.')
+      return await action()
+    } finally {
+      chatRequest.current = false
+      setChatWorking(false)
+    }
+  }
+  const refreshFromChat = async (id: string) => {
+    await loadProject(id, true)
+    window.setTimeout(() => flowInstance?.fitView({ padding: 0.2, duration: 250 }), 70)
+  }
+  const sendChat = ({ settings, messages, conversationId, files, onUploaded }: ChatRequest) => runChatOperation(async () => {
+    const attachments = files.length ? await post<ChatAttachment[]>(`/chat/attachments/${conversationId}`,
+      await Promise.all(files.map(async file => ({ name: file.name, data: encodeFileBase64(await file.arrayBuffer()) })))) : []
+    onUploaded(attachments)
+    const last = messages.at(-1)
+    if (last && attachments.length) last.attachmentIds = attachments.map(file => file.id)
+    const result = await post<ChatResult>('/chat', { settings, messages, conversationId, projectId, selectedNode: selectedNode ?? undefined })
+    if (result.changed && result.projectId) {
+      await refreshFromChat(result.projectId)
+      if (result.projectId !== projectId) await loadProjects()
+    }
+    return result
+  })
+  const undoChat = (undoId: string) => runChatOperation(async () => {
+    const result = await post<{ projectRemoved: boolean }>(`/projects/${encodeURIComponent(projectId)}/chat/undo/${encodeURIComponent(undoId)}`)
+    if (result.projectRemoved) {
+      setProjectId(''); setWorkflow(emptyWorkflow); setSource(''); setFiles([]); setSelectedNode(null); setWarnings([])
+      setDirty(false); setYamlDirty(false); setSkillEditorOpen(false); setSkillDirty(false); setTestsOpen(false)
+      await loadProjects()
+    } else await refreshFromChat(projectId)
+    return result
+  })
   useEffect(() => {
-    if (projectId || !projects.length) return
+    if (chatWorking || projectId || !projects.length) return
     const requested = new URLSearchParams(window.location.search).get('project')
     loadProject(projects.some(project => project.id === requested) ? requested! : projects[0].id)
-  }, [projects, projectId, loadProject])
+  }, [chatWorking, projects, projectId, loadProject])
 
 
   useEffect(() => {
@@ -448,16 +514,21 @@ export default function App() {
     const transition = workflow.nodes[source]?.next?.[transitionIndex(id, source, target)]
     return !!(transition?.source_handle || transition?.target_handle)
   }
-  const setNodeState = (id: string, state: 'normal' | 'initial' | 'final') => {
+  const setNodeState = (id: string, state: NodeState) => {
     setWorkflow(old => {
+      if (!old.nodes[id]) return old
+      let start = old.start
+      if (state === 'initial') start = id
+      else if (start === id) {
+        const replacement = replacementStart(old, id)
+        if (!replacement) return old
+        start = replacement
+      }
       const node = { ...old.nodes[id], terminal: state === 'final' }
       // A final state ends the run: it has no arcs, evaluation or failure route.
       if (state === 'final') { delete node.next; delete node.evaluation; delete node.on_fail; delete node.max_attempts }
       else { node.next ??= []; delete node.postcondition }
       const nextNodes = { ...old.nodes, [id]: node }
-      let start = old.start
-      if (state === 'initial') start = id
-      else if (start === id) start = Object.keys(nextNodes).find(candidate => candidate !== id) || ''
       return { ...old, start, nodes: nextNodes }
     })
     setDirty(true)
@@ -471,14 +542,7 @@ export default function App() {
     while (existing.includes(candidate)) candidate = `${base}-${index++}`
     return candidate
   }
-  const createProject = () => { setMobileProjectOpen(false); setDialogName(''); setProjectParentPath(''); setDialog({ kind: 'project' }) }
-  const chooseProjectFolder = async () => {
-    setFolderPickerBusy(true)
-    try {
-      const result = await api<{ path: string }>('/folder-picker')
-      if (result.path) setProjectParentPath(result.path)
-    } catch (error) { tell(error) } finally { setFolderPickerBusy(false) }
-  }
+  const createProject = () => { setMobileProjectOpen(false); setDialogName(''); setProjectParentPath(''); setFolderBrowserOpen(false); setDialog({ kind: 'project' }) }
   const renameProject = (project: Project) => { setDialogName(project.name); setProjectMenuId(''); setDialog({ kind: 'rename', projectId: project.id }) }
   const confirmDeleteProject = (project: Project) => { setProjectMenuId(''); setDialogName(project.name); setDialog({ kind: 'delete', projectId: project.id }) }
   const submitDialog = async () => {
@@ -530,22 +594,22 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!dirty || !projectId || lastWorkflowAutosaveRef.current === workflowSignature) return
+    if (chatWorking || !dirty || !projectId || lastWorkflowAutosaveRef.current === workflowSignature) return
     const signature = workflowSignature
     const timer = window.setTimeout(() => {
-      if (busy) return
+      if (busy || chatRequest.current) return
       lastWorkflowAutosaveRef.current = signature
       void saveWorkflow()
     }, 700)
     return () => window.clearTimeout(timer)
-  }, [busy, dirty, projectId, workflow, source, yamlDirty])
+  }, [busy, chatWorking, dirty, projectId, workflow, source, yamlDirty])
   const openSkillEditor = async () => {
     const path = selected?.skill?.path
     if (!path || !projectId) { tell('This Skill has no Markdown file configured.'); return }
     try {
       const response = await fetch(`/api/projects/${projectId}/files/${encodedProjectPath(path)}`)
       if (!response.ok) throw new Error((await response.json()).detail || 'Could not load Skill Markdown')
-      setSkillEditorPath(path); setSkillEditorLabel(selected.label || 'Skill'); setSkillMarkdown(await response.text()); setSkillDirty(false); setSkillPreview(false); setSkillEditorOpen(true)
+      setSkillEditorPath(path); setSkillEditorLabel(selected.label || 'Skill'); setSkillMarkdown(await response.text()); setSkillDirty(false); setSkillPreview(false); setSkillEditorMaximized(false); setSkillEditorOpen(true)
     } catch (error) { tell(error) }
   }
   useEffect(() => {
@@ -566,15 +630,15 @@ export default function App() {
     } catch (error) { tell(error); return false } finally { setSkillBusy(false) }
   }
   useEffect(() => {
-    if (!skillEditorOpen || !skillDirty || !projectId || !skillEditorPath || lastSkillAutosaveRef.current === skillSignature) return
+    if (chatWorking || !skillEditorOpen || !skillDirty || !projectId || !skillEditorPath || lastSkillAutosaveRef.current === skillSignature) return
     const signature = skillSignature
     const timer = window.setTimeout(() => {
-      if (skillBusy) return
+      if (skillBusy || chatRequest.current) return
       lastSkillAutosaveRef.current = signature
       void saveSkillMarkdown()
     }, 700)
     return () => window.clearTimeout(timer)
-  }, [skillBusy, skillDirty, skillEditorOpen, skillEditorPath, projectId, skillMarkdown])
+  }, [chatWorking, skillBusy, skillDirty, skillEditorOpen, skillEditorPath, projectId, skillMarkdown])
   // Files imported for the selected step live next to its SKILL.md.
   const selectedSkillPath: string = (selectedNode && workflow.nodes[selectedNode]?.skill?.path) || ''
   const skillDirectory = selectedSkillPath.includes('/') ? selectedSkillPath.slice(0, selectedSkillPath.lastIndexOf('/') + 1) : ''
@@ -675,10 +739,25 @@ export default function App() {
   }
 
   const selected = selectedNode ? workflow.nodes[selectedNode] : null
+  const inspectorExpanded = !!selected && inspectorMaximized && !inspectorCollapsed
+  const inspectorSizeLabel = inspectorExpanded ? 'Restore Inspector size' : 'Maximize Inspector'
+  const markdownExpanded = skillEditorOpen && skillEditorMaximized
+  const markdownSizeLabel = markdownExpanded ? 'Restore Markdown editor size' : 'Maximize Markdown editor'
+  useEffect(() => {
+    if (!selectedNode) setInspectorMaximized(false)
+  }, [selectedNode])
+
+  const inspectNode = (id: string) => {
+    setSelectedNode(id)
+    setInspectorCollapsed(false)
+    setMobileInspectorOpen(true)
+    setContextMenu(null)
+  }
+  const contextNodeId = contextMenu?.target?.kind === 'node' ? contextMenu.target.id : null
 
   return <div className="app-shell">
-    <header className="topbar">
-      <div className="brand"><button className="icon-plain explorer-toggle" aria-label={explorerCollapsed ? 'Show Explorer' : 'Hide Explorer'} aria-pressed={!explorerCollapsed} title={`${explorerCollapsed ? 'Show' : 'Hide'} Explorer (${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+'}B)`} onClick={toggleExplorer}>{explorerCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button><div className="brand-mark"><Workflow size={21} /></div><strong>Visage</strong>{appVersion.version && <span className="app-version" title={`Visage ${appVersion.version}${appVersion.build ? ` · build ${appVersion.build}` : ''}`}>v{appVersion.version}</span>}</div>
+    <header className="topbar" inert={chatWorking}>
+      <div className="brand"><div className="brand-mark"><Workflow size={21} /></div><strong>Visage</strong></div>
       <div className="top-actions">{!!warnings.length && <div className="warnings-wrap"><button className="button subtle warnings-button" aria-label={`${warnings.length} workflow warning(s)`} title="Workflow warnings" aria-expanded={warningsOpen} onClick={() => setWarningsOpen(open => !open)}><TriangleAlert size={14} />{warnings.length}</button>{warningsOpen && <div className="warnings-panel" role="dialog" aria-label="Workflow warnings"><span className="eyebrow">WARNINGS</span><ul>{warnings.map(warning => <li key={warning}>{warning}</li>)}</ul><p className="helper">Warnings do not block saving. Fix them before exporting the plugin.</p></div>}</div>}<button className="button subtle icon-button" data-tooltip="Tests" aria-label="Tests" aria-pressed={testsOpen} onClick={async () => { if (!testsOpen && (dirty || yamlDirty) && !(await saveWorkflow())) return; setTestsOpen(open => !open) }} disabled={!projectId}><FlaskConical size={15} /></button><div className="export-wrap"><button className="button subtle icon-button" data-tooltip="Export" aria-label="Export" aria-haspopup="menu" aria-expanded={exportMenuOpen} onClick={() => setExportMenuOpen(open => !open)} disabled={!projectId || busy}><Package size={15} /></button>{exportMenuOpen && <div className="project-menu export-menu" role="menu">
         <button role="menuitem" onClick={exportPlugin}><Package size={14} /><span><strong>Plugin</strong><small>Claude Code and Codex (.zip)</small></span></button>
         <button role="menuitem" onClick={exportImage}><ImageIcon size={14} /><span><strong>Image</strong><small>The flow as shown (.png)</small></span></button>
@@ -698,26 +777,33 @@ export default function App() {
       </div>}</div></div>
     </header>
 
-    <div className="workspace" style={{ '--left-panel-width': `${explorerCollapsed ? 0 : explorerWidth}px`, '--left-resize-width': explorerCollapsed ? '0px' : '7px', '--right-panel-width': `${selected && !inspectorCollapsed ? inspectorWidth : 0}px` } as React.CSSProperties}>
-      <aside className={`sidebar dock-left ${mobileProjectOpen ? 'open' : ''} ${explorerCollapsed ? 'collapsed' : ''}`} aria-hidden={explorerCollapsed && !mobileProjectOpen}>
-        <div className="sidebar-title">EXPLORER <div className="sidebar-title-actions"><button className="icon-plain" title="New project" onClick={createProject}><Plus size={16} /></button></div></div>
-        <div className="sidebar-section"><div className="section-heading"><Folder size={15} /> PROJECTS</div>{projects.map(project => <div className={`project-item-row ${project.id === projectId ? 'active' : ''}`} key={project.id}><button className="tree-item project-select" title={project.root_path || project.name} onClick={() => loadProject(project.id)}><span className="tree-dot" />{project.name}</button><div className="project-menu-wrap"><button className="project-more" aria-label={`Options for ${project.name}`} title="Project options" aria-haspopup="menu" aria-expanded={projectMenuId === project.id} onClick={event => { event.stopPropagation(); setProjectMenuId(value => value === project.id ? '' : project.id) }}><Ellipsis size={17} /></button>{projectMenuId === project.id && <div className="project-menu" role="menu"><button role="menuitem" onClick={() => renameProject(project)}><Pencil size={14} />Rename project</button><button role="menuitem" className="danger" onClick={() => confirmDeleteProject(project)}><Trash2 size={14} />Delete project</button></div>}</div></div>)}{!projects.length && <div className="empty-small">Create a project to begin.</div>}</div>
+    <div className={`workspace${inspectorExpanded ? ' inspector-expanded' : ''}${markdownExpanded ? ' markdown-editor-expanded' : ''}`} inert={markdownExpanded} style={{ '--left-panel-width': `${explorerCollapsed ? 0 : explorerWidth}px`, '--left-resize-width': explorerCollapsed ? '0px' : '7px', '--right-panel-width': `${selected && !inspectorCollapsed ? inspectorWidth : 0}px` } as React.CSSProperties}>
+      <aside id="project-explorer" className={`sidebar dock-left ${mobileProjectOpen ? 'open' : ''} ${explorerCollapsed ? 'collapsed' : ''}`}>
+        <div className="sidebar-title" inert={chatWorking}>EXPLORER <div className="sidebar-title-actions"><button className="icon-plain" title="New project" onClick={createProject}><Plus size={16} /></button></div></div>
+        <div className="sidebar-section" inert={chatWorking}><div className="section-heading"><Folder size={15} /> PROJECTS</div>{projects.map(project => <div className={`project-item-row ${project.id === projectId ? 'active' : ''}`} key={project.id}><button className="tree-item project-select" title={project.root_path || project.name} onClick={() => loadProject(project.id)}><span className="tree-dot" />{project.name}</button><div className="project-menu-wrap"><button className="project-more" aria-label={`Options for ${project.name}`} title="Project options" aria-haspopup="menu" aria-expanded={projectMenuId === project.id} onClick={event => { event.stopPropagation(); setProjectMenuId(value => value === project.id ? '' : project.id) }}><Ellipsis size={17} /></button>{projectMenuId === project.id && <div className="project-menu" role="menu"><button role="menuitem" onClick={() => renameProject(project)}><Pencil size={14} />Rename project</button><button role="menuitem" className="danger" onClick={() => confirmDeleteProject(project)}><Trash2 size={14} />Delete project</button></div>}</div></div>)}{!projects.length && <div className="empty-small">Create a project to begin.</div>}</div>
+        <WorkflowChat projectId={projectId} busy={chatWorking} disabled={busy || skillBusy} onSend={sendChat} onUndo={undoChat} />
       </aside>
       {mobileProjectOpen && <div className="mobile-sidebar-backdrop" onClick={() => setMobileProjectOpen(false)} />}
 
       {!explorerCollapsed && <div className="resize-handle left" role="separator" aria-orientation="vertical" aria-label="Resize Explorer" aria-valuemin={160} aria-valuemax={440} aria-valuenow={explorerWidth} tabIndex={0} onPointerDown={event => beginResize('left', event)} onKeyDown={event => { if (event.key === 'ArrowRight') setExplorerWidth(value => Math.min(440, value + 12)); if (event.key === 'ArrowLeft') setExplorerWidth(value => Math.max(160, value - 12)) }}><GripVertical size={13} /></div>}
 
-      <main className="main-area">
+      <main className="main-area" inert={chatWorking || inspectorExpanded}>
         <div className="canvas-wrap" ref={canvasRef}>
-          <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onInit={setFlowInstance} onPaneClick={() => { setContextMenu(null); setSelectedNode(null) }} onPaneContextMenu={event => openContextMenu(event)} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onNodesDelete={deleted => deleted.forEach(node => removeNode(node.id))} onEdgesDelete={removeEdges} onNodeClick={(_, node) => { setSelectedNode(node.id); setContextMenu(null) }} onNodeContextMenu={(event, node) => { setSelectedNode(node.id); openContextMenu(event, { kind: 'node', id: node.id }) }} onEdgeClick={() => setContextMenu(null)} onEdgeContextMenu={(event, edge) => openContextMenu(event, { kind: 'edge', id: edge.id, source: edge.source, target: edge.target })} onNodeDragStop={onMoveEnd} onConnect={onConnect} connectionMode={ConnectionMode.Loose} fitView fitViewOptions={{ padding: 0.23 }} minZoom={0.35} maxZoom={1.5} proOptions={{ hideAttribution: false }}><Background color="#d8e2ef" gap={22} size={1} /><Controls /></ReactFlow>
+          <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onInit={setFlowInstance} onPaneClick={() => { setContextMenu(null); setSelectedNode(null) }} onPaneContextMenu={event => openContextMenu(event)} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onNodesDelete={deleted => deleted.forEach(node => removeNode(node.id))} onEdgesDelete={removeEdges} onNodeClick={(_, node) => inspectNode(node.id)} onNodeContextMenu={(event, node) => { setSelectedNode(node.id); openContextMenu(event, { kind: 'node', id: node.id }) }} onEdgeClick={() => setContextMenu(null)} onEdgeContextMenu={(event, edge) => openContextMenu(event, { kind: 'edge', id: edge.id, source: edge.source, target: edge.target })} onNodeDragStop={onMoveEnd} onConnect={onConnect} connectionMode={ConnectionMode.Loose} fitView fitViewOptions={{ padding: 0.23 }} minZoom={0.35} maxZoom={1.5} proOptions={{ hideAttribution: true }}><Background color="#d8e2ef" gap={22} size={1} /><Controls /></ReactFlow>
           {contextMenu && <div className="canvas-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={event => event.preventDefault()}>
             <span className="context-menu-title">Add node</span>
             <div className="context-menu-grid">
               <button role="menuitem" onClick={() => addNode('skill', contextMenu.flowPosition)} disabled={busy}><SquarePlus size={14} />Step</button>
             </div>
-            {contextMenu.target?.kind === 'node' && <>
+            {contextNodeId && workflow.nodes[contextNodeId] && <>
               <span className="context-menu-divider" />
-              <button className="danger" role="menuitem" onClick={() => contextMenu.target?.kind === 'node' && removeNode(contextMenu.target.id)}><Trash2 size={14} />Delete node</button>
+              <span className="context-menu-title">Node state</span>
+              {nodeStateOptions(workflow, contextNodeId).map(({ value, label, checked, disabled }) => <button
+                key={value} type="button" role="menuitemradio" aria-checked={checked} disabled={disabled}
+                onClick={() => { if (!checked) setNodeState(contextNodeId, value); setContextMenu(null) }}
+              ><Check size={14} aria-hidden="true" style={{ visibility: checked ? 'visible' : 'hidden' }} />{label}</button>)}
+              <span className="context-menu-divider" />
+              <button className="danger" role="menuitem" onClick={() => removeNode(contextNodeId)}><Trash2 size={14} />Delete node</button>
             </>}
             {contextMenu.target?.kind === 'edge' && <>
               <span className="context-menu-divider" />
@@ -725,23 +811,34 @@ export default function App() {
               <button className="danger" role="menuitem" onClick={() => contextMenu.target?.kind === 'edge' && removeEdge(contextMenu.target.id, contextMenu.target.source, contextMenu.target.target)}><Unplug size={14} />Delete connection</button>
             </>}
           </div>}
-          <div className="line-style-toggle"><button type="button" className="add-node-button" aria-label="Add node" title="Add a step node" disabled={!projectId || busy} onClick={addNodeFromToolbar}><Plus size={14} /></button><span className="toolbar-separator" aria-hidden="true" /><div className="line-style-options" role="radiogroup" aria-label="Line style">{LINE_STYLES.map(({ value, label, icon: Icon }) => <button key={value} type="button" role="radio" aria-checked={lineStyle === value} aria-label={label} title={label} className={lineStyle === value ? 'active' : ''} onClick={() => setLineStyle(value)}><Icon size={14} /></button>)}</div><span className="toolbar-separator" aria-hidden="true" /><button type="button" aria-label="Reorganize layout" title="Reorganize layout: arrange the steps along the flow, without overlaps, and fit them on screen. Click again for another arrangement" disabled={!Object.keys(workflow.nodes || {}).length} onClick={arrangeLayout}><RefreshCw size={14} /></button></div>
+          <div className="line-style-toggle">
+            <button type="button" className="explorer-toggle" aria-label="Toggle Explorer" aria-controls="project-explorer" title={`Show or hide Explorer (${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+'}B)`} onClick={toggleExplorer}>
+              <PanelLeftOpen className={explorerCollapsed ? undefined : 'explorer-open-mobile-icon'} size={16} aria-hidden="true" />
+              {!explorerCollapsed && <PanelLeftClose className="explorer-close-icon" size={16} aria-hidden="true" />}
+            </button>
+            <span className="toolbar-separator" aria-hidden="true" />
+            <button type="button" className="add-node-button" aria-label="Add node" title="Add a step node" disabled={!projectId || busy} onClick={addNodeFromToolbar}><Plus size={14} /></button><span className="toolbar-separator" aria-hidden="true" /><div className="line-style-options" role="radiogroup" aria-label="Line style">{LINE_STYLES.map(({ value, label, icon: Icon }) => <button key={value} type="button" role="radio" aria-checked={lineStyle === value} aria-label={label} title={label} className={lineStyle === value ? 'active' : ''} onClick={() => setLineStyle(value)}><Icon size={14} /></button>)}</div><span className="toolbar-separator" aria-hidden="true" /><button type="button" aria-label="Reorganize layout" title="Reorganize layout: arrange the steps along the flow, without overlaps, and fit them on screen. Click again for another arrangement" disabled={!Object.keys(workflow.nodes || {}).length} onClick={arrangeLayout}><RefreshCw size={14} /></button>
+          </div>
           <div className="canvas-hint">Drag nodes to arrange · Connect handles to add transitions</div>
         </div>
 
       </main>
 
-      {selected && !inspectorCollapsed && <div className="resize-handle right" role="separator" aria-orientation="vertical" aria-label="Resize Inspector" aria-valuemin={160} aria-valuemax={440} aria-valuenow={inspectorWidth} tabIndex={0} onPointerDown={event => beginResize('right', event)} onKeyDown={event => { if (event.key === 'ArrowRight') setInspectorWidth(value => Math.min(440, value + 12)); if (event.key === 'ArrowLeft') setInspectorWidth(value => Math.max(160, value - 12)) }}><GripVertical size={13} /></div>}
+      {selected && !inspectorCollapsed && !inspectorExpanded && <div className="resize-handle right" role="separator" aria-orientation="vertical" aria-label="Resize Inspector" aria-valuemin={160} aria-valuemax={440} aria-valuenow={inspectorWidth} tabIndex={0} onPointerDown={event => beginResize('right', event)} onKeyDown={event => { if (event.key === 'ArrowRight') setInspectorWidth(value => Math.min(440, value + 12)); if (event.key === 'ArrowLeft') setInspectorWidth(value => Math.max(160, value - 12)) }}><GripVertical size={13} /></div>}
 
-      {selected && <aside className={`inspector dock-right ${inspectorCollapsed ? 'collapsed' : ''} ${mobileInspectorOpen ? 'open' : ''}`}><div className="inspector-top"><div className="inspector-panel-actions"><button className="icon-plain desktop-collapse" title="Collapse Inspector" onClick={() => setInspectorCollapsed(true)}>×</button></div><button className="mobile-close" onClick={() => setMobileInspectorOpen(false)}>Close ×</button><span className="eyebrow">INSPECTOR</span><h2>{selected.label || selectedNode}</h2><p>Edit this step and its instructions.</p></div>
+      {selected && <aside aria-label="Inspector" inert={chatWorking} className={`inspector dock-right ${inspectorCollapsed ? 'collapsed' : ''} ${mobileInspectorOpen ? 'open' : ''}`}>
+        <div className="inspector-top">
+          <div className="inspector-panel-actions">
+            <button type="button" className="icon-plain" aria-label={inspectorSizeLabel} title={inspectorSizeLabel} onClick={() => setInspectorMaximized(value => !value)}>{inspectorExpanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>
+            <button type="button" className="icon-plain desktop-collapse" aria-label="Collapse Inspector" title="Collapse Inspector" onClick={() => { setInspectorMaximized(false); setInspectorCollapsed(true) }}>×</button>
+            <button type="button" className="mobile-close" aria-label="Close Inspector" onClick={() => { setInspectorMaximized(false); setMobileInspectorOpen(false) }}>Close ×</button>
+          </div>
+          <span className="eyebrow">INSPECTOR</span><h2>{selected.label || selectedNode}</h2><p>Edit this step and its instructions.</p>
+        </div>
         <div className="inspector-body">
           <div className="field"><label>Label</label><input value={selected.label || ''} onChange={e => updateNode(selectedNode!, { label: e.target.value })} /></div>
           <div className="field"><label>Description</label><textarea rows={2} value={selected.description || ''} onChange={e => updateNode(selectedNode!, { description: e.target.value })} placeholder="Briefly describe this step" /></div>
-          <fieldset className="field state-field"><legend>State</legend><div className="state-options">{(['normal', 'initial', 'final'] as const).map(state => {
-            const checked = workflow.start === selectedNode ? state === 'initial' : selected.terminal ? state === 'final' : state === 'normal'
-            const disabled = (state === 'normal' || state === 'final') && workflow.start === selectedNode && Object.keys(workflow.nodes).length === 1
-            return <label key={state} className={checked ? 'checked' : ''}><input type="radio" name="node-state" value={state} checked={checked} disabled={disabled} onChange={() => setNodeState(selectedNode!, state)} />{state === 'initial' ? 'Initial' : state === 'final' ? 'Final' : 'Normal'}</label>
-          })}</div></fieldset>
+          <fieldset className="field state-field"><legend>State</legend><div className="state-options">{nodeStateOptions(workflow, selectedNode!).map(({ value, label, checked, disabled }) => <label key={value} className={checked ? 'checked' : ''}><input type="radio" name="node-state" value={value} checked={checked} disabled={disabled} onChange={() => setNodeState(selectedNode!, value)} />{label}</label>)}</div></fieldset>
           <div className="field node-skill-actions"><label>Skill</label><button type="button" className="button skill-open-button" onClick={openSkillEditor} disabled={skillBusy}><BookOpen size={15} /> Edit Skill Markdown</button><input ref={importSkillInput} type="file" multiple hidden onChange={event => importSkillFiles(event.target.files)} /><button type="button" className="button skill-import-button" onClick={() => importSkillInput.current?.click()} disabled={skillBusy}><Upload size={15} /> Import files</button><p className="helper">Markdown, PDF, code and other reference files.</p>
             {!!skillResources.length && <ul className="skill-resources" aria-label="Imported files">{skillResources.map(path => {
               const name = path.slice(skillDirectory.length)
@@ -759,17 +856,41 @@ export default function App() {
         </div>
       </aside>}
     </div>
-    {testsOpen && projectId && <TestsPanel key={projectId} projectId={projectId} labels={Object.fromEntries(Object.entries(workflow.nodes).map(([id, node]: [string, any]) => [id, node.label || id]))} onClose={() => setTestsOpen(false)} onHighlight={setHighlightedPath} onSaved={async () => setFiles(await api(`/projects/${projectId}/files`))} />}
-    {skillEditorOpen && <section className="skill-editor-drawer" aria-label="Skill Markdown editor"><header className="skill-editor-header"><div><span className="eyebrow">SKILL · {skillEditorLabel}</span><h2>Markdown editor</h2></div><div className="skill-editor-header-actions"><button className="button subtle preview-toggle" aria-label={skillPreview ? 'Edit Markdown' : 'Preview Markdown'} onClick={() => setSkillPreview(value => !value)}>{skillPreview ? <Code2 size={15} /> : <Eye size={15} />}{skillPreview ? 'Edit' : 'Preview'}</button><button className="icon-plain" aria-label="Close Skill editor" title="Close" onClick={closeSkillEditor}>×</button></div></header>{skillPreview ? <article className="markdown-preview" dangerouslySetInnerHTML={{ __html: renderedSkillMarkdown }} /> : <div className="skill-markdown-editor"><Editor height="100%" language="markdown" theme="vs-light" value={skillMarkdown} onChange={value => { setSkillMarkdown(value || ''); setSkillDirty(true) }} options={{ minimap: { enabled: false }, fontSize: TEXT.body, fontFamily: FONT_MONO, scrollBeyondLastLine: false, wordWrap: 'on' }} /></div>}<footer className="skill-editor-footer"><span className={skillBusy || skillDirty ? 'unsaved' : 'saved'}>{skillBusy || skillDirty ? 'Saving…' : 'Saved'}</span></footer></section>}
+    {testsOpen && projectId && <div inert={chatWorking}><TestsPanel key={projectId} projectId={projectId} labels={Object.fromEntries(Object.entries(workflow.nodes).map(([id, node]: [string, any]) => [id, node.label || id]))} onClose={() => setTestsOpen(false)} onHighlight={setHighlightedPath} onSaved={async () => setFiles(await api(`/projects/${projectId}/files`))} /></div>}
+    {appVersion.version && <footer className="app-footer"><span title={appVersion.build ? `Build ${appVersion.build}` : undefined}>Visage v{appVersion.version}</span></footer>}
+    {skillEditorOpen && <section className={`skill-editor-drawer${markdownExpanded ? ' maximized' : ''}`} aria-label="Skill Markdown editor" inert={chatWorking}>
+      <header className="skill-editor-header">
+        <div><span className="eyebrow">SKILL · {skillEditorLabel}</span><h2>Markdown editor</h2></div>
+        <div className="skill-editor-header-actions">
+          <button type="button" className="button subtle preview-toggle" aria-label={skillPreview ? 'Edit Markdown' : 'Preview Markdown'} onClick={() => setSkillPreview(value => !value)}>{skillPreview ? <Code2 size={15} /> : <Eye size={15} />}{skillPreview ? 'Edit' : 'Preview'}</button>
+          <button type="button" className="icon-plain" aria-label={markdownSizeLabel} title={markdownSizeLabel} onClick={() => setSkillEditorMaximized(value => !value)}>{markdownExpanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>
+          <button type="button" className="icon-plain" aria-label="Close Skill editor" title="Close" onClick={closeSkillEditor}>×</button>
+        </div>
+      </header>
+      {skillPreview ? <article className="markdown-preview" dangerouslySetInnerHTML={{ __html: renderedSkillMarkdown }} /> : <div className="skill-markdown-editor">
+        <Editor height="100%" language="markdown" theme="vs-light" value={skillMarkdown} onChange={value => { setSkillMarkdown(value || ''); setSkillDirty(true) }} options={{ automaticLayout: true, minimap: { enabled: false }, fontSize: TEXT.body, fontFamily: FONT_MONO, scrollBeyondLastLine: false, wordWrap: 'on' }} />
+      </div>}
+      <footer className="skill-editor-footer"><span className={skillBusy || skillDirty ? 'unsaved' : 'saved'}>{skillBusy || skillDirty ? 'Saving…' : 'Saved'}</span></footer>
+    </section>}
     {dialog && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setDialog(null) }}><form className={`modal ${dialog.kind === 'project' ? 'project-create-modal' : ''}`} onSubmit={event => { event.preventDefault(); submitDialog() }}>
       <span className="eyebrow">{dialog.kind === 'project' ? 'NEW PROJECT' : dialog.kind === 'rename' ? 'RENAME PROJECT' : 'DELETE PROJECT'}</span>
       <h2>{dialog.kind === 'project' ? 'Create a project' : dialog.kind === 'rename' ? 'Rename project' : 'Delete project?'}</h2>
       {dialog.kind === 'delete' ? <p>Delete “{dialogName}”, its project folder and everything inside it? This cannot be undone.</p> : <>
         <p>{dialog.kind === 'project' ? 'Choose a name and location for this project.' : 'Choose a new project name.'}</p>
         <label>Project name<input autoFocus required value={dialogName} onChange={event => setDialogName(event.target.value)} placeholder="My workflow" /></label>
-        {dialog.kind === 'project' && <div className="project-folder-picker"><label>Project location</label><div className="project-folder-row"><input value={projectParentPath} onChange={event => setProjectParentPath(event.target.value)} placeholder="Choose a parent folder" aria-label="Project parent folder" /><button type="button" className="button" onClick={chooseProjectFolder} disabled={folderPickerBusy}><FolderPlus size={15} />{folderPickerBusy ? 'Opening…' : 'Choose folder'}</button></div>{projectParentPath && <p className="project-folder-preview">Project files will be saved to <strong>{projectParentPath}/{slug(dialogName || 'project')}</strong></p>}</div>}
+        {dialog.kind === 'project' && <div className="project-folder-picker">
+          <label htmlFor="project-parent-folder">Project location</label>
+          <div className="project-folder-row">
+            <input id="project-parent-folder" value={projectParentPath} onChange={event => setProjectParentPath(event.target.value)} placeholder="Choose or enter a parent folder" />
+            <button type="button" className="button" aria-expanded={folderBrowserOpen} onClick={() => setFolderBrowserOpen(open => !open)}>
+              <FolderPlus size={15} aria-hidden="true" />{folderBrowserOpen ? 'Close folders' : 'Choose folder'}
+            </button>
+          </div>
+          {folderBrowserOpen && <FolderBrowser initialPath={projectParentPath} onChoose={path => { setProjectParentPath(path); setFolderBrowserOpen(false) }} />}
+          {projectParentPath && <p className="project-folder-preview">Project files will be saved to <strong>{projectParentPath.replace(/[\\/]$/, '')}/{slug(dialogName || 'project')}</strong></p>}
+        </div>}
       </>}
-      <div className="modal-actions"><button type="button" onClick={() => setDialog(null)}>Cancel</button><button type="submit" disabled={dialog.kind === 'project' && (!projectParentPath || folderPickerBusy)} className={dialog.kind === 'delete' ? 'delete-confirm' : 'create'}>{dialog.kind === 'project' ? 'Create project' : dialog.kind === 'rename' ? 'Save name' : 'Delete project'}</button></div>
+      <div className="modal-actions"><button type="button" onClick={() => setDialog(null)}>Cancel</button><button type="submit" disabled={dialog.kind === 'project' && !projectParentPath} className={dialog.kind === 'delete' ? 'delete-confirm' : 'create'}>{dialog.kind === 'project' ? 'Create project' : dialog.kind === 'rename' ? 'Save name' : 'Delete project'}</button></div>
     </form></div>}
     {notice && <div className="notice"><span>{notice}</span>{layoutUndo && <button type="button" className="notice-action" onClick={undoLayout}>Undo</button>}<button onClick={() => setNotice('')}>×</button></div>}
   </div>

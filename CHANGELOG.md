@@ -9,17 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
 ### Added
 
+- Workflow chat at the bottom of the Explorer creates and edits projects. It supports OpenAI, the Anthropic API, DeepSeek, LM Studio, Codex / ChatGPT CLI and Claude Code CLI, with provider settings saved locally.
+- The chat saves conversations by project in the browser. Start a new conversation, resume one from the history, delete a conversation or clear the full history.
+- Attach files using the paperclip or by dragging them into the chat. The agent can read text, use images and PDFs with compatible providers, and import originals into a project.
+- **Undo changes** restores files modified by a chat response and detects later edits to those files before restoring them. Undo can also archive a project created by the chat if it has no later edits.
+- Right-click a node to change its state. Use the expand icon to maximize and restore the Inspector or the Skill Markdown editor and preview.
+- **Create folder** in the project location picker creates a subfolder and opens it for selection.
 - A button in the canvas toolbar adds a step at the centre of the visible canvas. It selects the new step and opens the Inspector, and searches outward for a free slot so it does not land on an existing node.
 - A help button next to Export opens a panel with the editor shortcuts and links to the README, the harness/MCP guide, the workflow format and the testing guide.
 
 ### Changed
 
-- The editor follows one type scale: `style.css` defines `--text-micro` (11px), `--text-small` (12px), `--text-body` (13px), `--text-emphasis` (14px), `--text-title` (16px) and `--text-heading` (18px), and every label, button, field, menu, step title and hint uses one of them. Arc labels, the Monaco editors and React Flow's attribution are on the same scale. Text that used to be 9–10.5px is no longer below 11px, and a test fails if the stylesheet gains an ad-hoc pixel size again.
+- The version moved to the editor footer. The Explorer toggle moved to the canvas toolbar.
+- Final nodes use the same color as the initial marker. Their double border has wider spacing and a stronger outer line.
+- The canvas hides the React Flow credit. The distribution includes its MIT license notice.
+- The editor follows one type scale: `style.css` defines `--text-micro` (11px), `--text-small` (12px), `--text-body` (13px), `--text-emphasis` (14px), `--text-title` (16px) and `--text-heading` (18px), and every label, button, field, menu, step title and hint uses one of them. Arc labels and the Monaco editors are on the same scale. Text that used to be 9–10.5px is no longer below 11px, and a test fails if the stylesheet gains an ad-hoc pixel size again.
 
 ### Fixed
 
+- **Choose folder** opens a folder browser inside Visage, avoiding the stalled native dialog on Windows.
+- The canvas is fully hidden while the Inspector or Markdown editor is maximized, preventing nodes from appearing over the editor.
 - Postconditions now run on Windows: the runner expands `$NAME`, `${NAME}` and `%NAME%` from the environment before the shell sees the command, so the documented `node "$VISAGE_SHARED_DIR/references/check.mjs"` no longer fails there (cmd.exe leaves `$NAME` alone).
 - `~` in `parent_path` and `output_dir` expands the same way on every platform: `HOME` is used when it is set (also on Windows) and `~\plugins` is accepted, and the export and project paths no longer disagree about which folder `~` is.
 - `visage conformance --command` quotes its placeholders for the shell it actually runs in, so a custom harness command works on Windows.
@@ -115,7 +128,8 @@ Initial Python version.
 - Added illustrative text labels to workflow arcs, separate from transition decision conditions.
 - Added an inline Markdown Skill editor and imports for binary or text resources into each Skill folder.
 
-[Unreleased]: https://github.com/ilexistools/Visage/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ilexistools/Visage/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ilexistools/Visage/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ilexistools/Visage/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ilexistools/Visage/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ilexistools/Visage/compare/v0.3.1...v0.4.0

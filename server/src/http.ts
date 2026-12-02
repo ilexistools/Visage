@@ -1,14 +1,18 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { spawn } from 'node:child_process'
+import { mkdir, readdir, stat } from 'node:fs/promises'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { basename, extname, join, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { chat } from './chat.ts'
+import { getChatSettings, putChatSettings } from './chatSettings.ts'
+import { undoChatChanges } from './chatUndo.ts'
+import { clearAttachments, getAttachment, readAttachment, saveAttachments } from './chatAttachments.ts'
 import { exportPlugin } from './exporter.ts'
 import { createMcpServer } from './mcp.ts'
 import { workflowToMermaid } from './mermaid.ts'
 import { getScenarios, testWorkflow } from './scenarios.ts'
 import * as projects from './projects.ts'
-import { badRequest, dataDir, HttpError, inside, notFound } from './store.ts'
+import { badRequest, dataDir, expandHome, homeDir, HttpError, inside, notFound } from './store.ts'
 import { BUILD, VERSION } from './version.ts'
 
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
@@ -18,7 +22,7 @@ const TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
 }
 
-type Handler = (request: IncomingMessage, params: string[], body: () => Promise<any>) => unknown | Promise<unknown>
+type Handler = (request: IncomingMessage, params: string[], body: () => Promise<any>, response: ServerResponse) => unknown | Promise<unknown>
 type Route = [method: string, pattern: RegExp, handler: Handler]
 
 function send(response: ServerResponse, status: number, body: unknown, type = 'application/json; charset=utf-8', headers: Record<string, string> = {}): void {
@@ -72,51 +76,87 @@ function isJsonWrite(request: IncomingMessage): boolean {
   return (request.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() === 'application/json'
 }
 
-function run(command: string, args: string[]): Promise<{ status: number | null; stdout: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] })
-    let stdout = ''
-    const timer = setTimeout(() => child.kill(), 180_000)
-    child.stdout.on('data', chunk => { stdout += chunk })
-    child.on('error', error => { clearTimeout(timer); reject(error) })
-    child.on('close', status => { clearTimeout(timer); resolve({ status, stdout }) })
+/** List folders on the server's filesystem without opening a desktop window. */
+async function folderPicker(request: IncomingMessage) {
+  const requested = new URL(request.url ?? '/', 'http://localhost').searchParams.get('path')
+  const windows = process.platform === 'win32'
+  if (windows && requested === '') {
+    const drives = Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', letter => letter + ':' + sep)
+    const entries = await Promise.all(drives.map(async path => {
+      const drive = await stat(path).catch(() => null)
+      return drive?.isDirectory() ? { name: path, path } : null
+    }))
+    return { path: null, parent: null, windows, folders: entries.filter(entry => entry !== null) }
+  }
+
+  const path = resolve(expandHome(requested || homeDir()))
+  const entries = await readdir(path, { withFileTypes: true }).catch(() => {
+    throw badRequest('Could not list this folder. Check the path and permissions.')
   })
+  const folders = await Promise.all(entries.map(async entry => {
+    const child = join(path, entry.name)
+    const directory = entry.isDirectory() || (entry.isSymbolicLink() && (await stat(child).catch(() => null))?.isDirectory())
+    return directory ? { name: entry.name, path: child } : null
+  }))
+  const parent = dirname(path)
+  return {
+    path, parent: parent === path ? null : parent, windows,
+    folders: folders.filter(folder => folder !== null).sort((a, b) => a.name.localeCompare(b.name)),
+  }
 }
 
-/** Open the native folder chooser without blocking other requests while it is open. */
-async function folderPicker(): Promise<{ path: string }> {
-  const prompt = 'Choose a location for the Visage project'
-  try {
-    let result
-    if (process.platform === 'darwin') {
-      result = await run('osascript', ['-e', `POSIX path of (choose folder with prompt "${prompt}")`])
-    } else if (process.platform === 'win32') {
-      const script = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; if($d.ShowDialog() -eq 'OK'){Write-Output $d.SelectedPath}"
-      result = await run('powershell', ['-NoProfile', '-STA', '-Command', script])
-    } else {
-      try {
-        result = await run('zenity', ['--file-selection', '--directory', `--title=${prompt}`])
-      } catch {
-        try { result = await run('kdialog', ['--getexistingdirectory', '.', '--title', prompt]) } catch {
-          throw badRequest('Install zenity or kdialog to use the folder picker, or enter a folder path manually.')
-        }
-      }
-    }
-    return { path: result.status === 0 ? result.stdout.trim().replace(/[\\/]$/, '') : '' }
-  } catch (error) {
-    if (error instanceof HttpError) throw error
-    throw badRequest(`Could not open the folder picker: ${(error as Error).message}`)
+async function createFolder(input: { parent?: unknown; name?: unknown } | undefined) {
+  const { parent, name } = input ?? {}
+  if (typeof parent !== 'string' || !isAbsolute(parent) || parent.includes('\0')) {
+    throw badRequest('Choose a parent folder first.')
   }
+  const folderName = typeof name === 'string' ? name.trim() : ''
+  if (!folderName || folderName === '.' || folderName === '..' || /[/\\\x00-\x1f]/.test(folderName)) {
+    throw badRequest('Enter a single folder name without slashes or control characters.')
+  }
+  if (process.platform === 'win32' && (
+    /[<>:"|?*]|\.$/.test(folderName) || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(\.|$)/i.test(folderName)
+  )) {
+    throw badRequest('That folder name is not allowed on Windows.')
+  }
+  const path = join(parent, folderName)
+  try {
+    await mkdir(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new HttpError(409, 'A file or folder with that name already exists.')
+    throw badRequest('Could not create the folder. Check the name and parent folder permissions.')
+  }
+  return { path }
 }
 
 const id = String.raw`([^/]+)`
 const routes: Route[] = [
   ['GET', /^\/api\/health$/, () => ({ status: 'ok', app: 'visage', version: VERSION, build: BUILD, data_dir: dataDir() })],
+  ['GET', /^\/api\/chat\/settings$/, getChatSettings],
+  ['PUT', /^\/api\/chat\/settings$/, async (_, __, body) => putChatSettings(await body())],
+  ['POST', new RegExp(`^/api/chat/attachments/${id}$`), async (_, [conversation], body) => saveAttachments(conversation, await body())],
+  ['DELETE', new RegExp(`^/api/chat/attachments/${id}$`), (_, [conversation]) => clearAttachments(conversation)],
+  ['GET', new RegExp(`^/api/chat/attachments/${id}/${id}$`), (_, [conversation, attachmentId]) => {
+    const record = getAttachment(conversation, attachmentId)
+    if (!record) throw notFound('This attachment is no longer available.')
+    const name = encodeURIComponent(record.name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`)
+    return new Raw(readAttachment(conversation, attachmentId), 'application/octet-stream', {
+      'Content-Disposition': `attachment; filename*=UTF-8''${name}`,
+      'X-Content-Type-Options': 'nosniff',
+    })
+  }],
+  ['POST', /^\/api\/chat$/, async (_, __, body, response) => {
+    const disconnected = new AbortController()
+    response.once('close', () => disconnected.abort())
+    return chat(await body(), disconnected.signal)
+  }],
   ['GET', /^\/api\/projects$/, () => projects.listProjects()],
+  ['POST', new RegExp(`^/api/projects/${id}/chat/undo/${id}$`), (_, [pid, undoId]) => undoChatChanges(pid, undoId)],
   ['POST', /^\/api\/projects$/, async (_, __, body) => projects.createProject(await body() ?? {})],
   ['PUT', new RegExp(`^/api/projects/${id}$`), async (_, [pid], body) => projects.renameProject(pid, (await body())?.name)],
   ['DELETE', new RegExp(`^/api/projects/${id}$`), (_, [pid]) => projects.deleteProject(pid)],
-  ['GET', /^\/api\/folder-picker$/, () => folderPicker()],
+  ['GET', /^\/api\/folder-picker$/, folderPicker],
+  ['POST', /^\/api\/folder-picker$/, async (_, __, body) => createFolder(await body())],
   ['GET', new RegExp(`^/api/projects/${id}/workflow$`), (_, [pid]) => projects.getWorkflow(pid)],
   ['PUT', new RegExp(`^/api/projects/${id}/workflow$`), async (_, [pid], body) => projects.putWorkflow(pid, (await body())?.source ?? '')],
   ['GET', new RegExp(`^/api/projects/${id}/validate$`), (_, [pid]) => projects.validateProject(pid)],
@@ -178,7 +218,7 @@ export function createHttpServer(options: { uiDir: string | null; editorUrl: () 
         const params = match.slice(1).map(part => {
           try { return decodeURIComponent(part) } catch { throw badRequest('Invalid URL encoding') }
         })
-        const result = await handler(request, params, () => readBody(request))
+        const result = await handler(request, params, () => readBody(request), response)
         if (result instanceof Raw) return send(response, 200, result.body, result.type, result.headers)
         return send(response, 200, result)
       }

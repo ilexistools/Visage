@@ -34,14 +34,14 @@ export function readJson<T>(path: string, fallback: T): T {
 }
 
 /** Write atomically so concurrent server processes never read a partial file. */
-export function writeText(path: string, content: string | Uint8Array): void {
+export function writeText(path: string, content: string | Uint8Array, mode?: number): void {
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.${randomBytes(4).toString('hex')}.tmp`
-  writeFileSync(temp, content)
+  writeFileSync(temp, content, { mode, flag: 'wx' })
   renameSync(temp, path)
 }
 
-export const writeJson = (path: string, value: unknown) => writeText(path, JSON.stringify(value, null, 2) + '\n')
+export const writeJson = (path: string, value: unknown, mode?: number) => writeText(path, JSON.stringify(value, null, 2) + '\n', mode)
 
 const registryPath = () => join(dataDir(), 'projects.json')
 
